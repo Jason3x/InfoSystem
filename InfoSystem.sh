@@ -1,26 +1,30 @@
 #!/bin/bash
 #--------------------------------------------------#
-# InfoSystem v3.0 - R36S / clones - ArkOS, dArkOS  #
+# InfoSystem v3.1 - R36S / clones - ArkOS, dArkOS  #
 # by Jason & lcdyk                                 #
 #                                                  #
 # InfoSystem.sh          : on-screen info          #
 # InfoSystem.sh --panel  : panel info in SSH       #
 # InfoSystem.sh --report : full panel report (SSH) #
+# InfoSystem.sh --update : update panel database   #
 #--------------------------------------------------#
 
-APP_NAME="R36S System Info v3.0 by Jason & lcdyk"
+APP_NAME="R36S System Info v3.1 by Jason & lcdyk"
 CURR_TTY="/dev/tty1"
 DT="${DT_BASE:-/sys/firmware/devicetree/base}"
 [ -d "$DT" ] || DT="/proc/device-tree"
 FDT="${FDT_FILE:-/sys/firmware/fdt}"
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPORT_FILE="$SELF_DIR/InfoSystem_panel_report.txt"
+DB_FILE="$SELF_DIR/InfoSystem_panels.db"
+DB_URL="${PANELS_URL:-https://raw.githubusercontent.com/Jason3x/InfoSystem/main/panels.db}"
 
 # ================= Panel database =================
 # S|<id>|<panel-init-sequence in hex, without spaces>
 # P|<id>|<reset gpio:pin>|<resolution>|<name>
 # pin = RK_PB7:15  RK_PC0:16  RK_PD3:27 (A=0-7, B=8-15, C=16-23, D=24-31)
 # One sequence can be shared by several boards: add one P line per board.
+# This block is generated from panels.db by tools/update_panels.py: edit panels.db.
 # "InfoSystem.sh --report" prints both lines ready to paste for a new panel.
 panel_db() {
 cat <<'PANEL_DB'
@@ -113,6 +117,34 @@ P|u8_p2|gpio3:15|480x800|U8 Panel 2
 PANEL_DB
 }
 
+# ================= Online database =================
+# Only well-formed lines are kept: the file is data, it is never executed
+valid_db_lines() {
+    LC_ALL=C grep -E '^(S\|[a-z0-9_]+\|([0-9a-f][0-9a-f])+|P\|[a-z0-9_]+\|(gpio[0-9]+:[0-9]+|none)\|[0-9]+x[0-9]+\|[A-Za-z0-9 ./+()_-]+)$' "$1" 2>/dev/null
+}
+
+# Downloaded lines first (newest names), then the built-in ones (offline use)
+all_panels() {
+    [ -f "$DB_FILE" ] && valid_db_lines "$DB_FILE"
+    panel_db
+}
+
+update_db() {
+    local tmp ok=1
+    tmp=$(mktemp) || return 1
+    if command -v curl >/dev/null; then
+        curl -fsSL --connect-timeout 4 -m 15 -o "$tmp" "$DB_URL" 2>/dev/null
+    else
+        wget -q -T 5 -t 1 -O "$tmp" "$DB_URL" 2>/dev/null
+    fi
+    # A partial or wrong download must not replace a good database
+    if [ "$(valid_db_lines "$tmp" | grep -c '^P')" -ge 40 ] && grep -q '^#END' "$tmp"; then
+        cp "$tmp" "$DB_FILE" 2>/dev/null && ok=0
+    fi
+    rm -f "$tmp"
+    return $ok
+}
+
 # ================= Device-tree helpers =================
 # Properties are read as raw bytes: no dtc needed, and no dependency on the
 # way dtc prints them ([..] or <0x..> depending on the length).
@@ -188,7 +220,7 @@ get_timing_node() {
 #   close   : same sequence on another board, or at least 85% of the same commands
 #   unknown : nothing similar enough
 match_panel() {
-    panel_db | awk -F'|' -v seq="$1" -v rst="$2" -v res="$3" '
+    all_panels | awk -F'|' -v seq="$1" -v rst="$2" -v res="$3" '
     BEGIN {
         for (i = 0; i < 256; i++) H[sprintf("%02x", i)] = i
         n = cmds(seq, CUR)
@@ -297,6 +329,14 @@ DetectPanel() {
     [ -z "$PANEL_RATE" ] && PANEL_RATE="Unknown"
 }
 
+# Panel not recognized: get the latest database, then try again
+DetectPanelAuto() {
+    DetectPanel
+    if [ "$PANEL_STATUS" != "exact" ] && [ -n "$PANEL_SEQ" ] && update_db; then
+        DetectPanel
+    fi
+}
+
 panel_match_text() {
     case "$PANEL_STATUS" in
         exact) echo "Exact" ;;
@@ -318,7 +358,7 @@ print_panel() {
 }
 
 print_report() {
-    echo "InfoSystem v3.0 panel report"
+    echo "InfoSystem v3.1 panel report"
     print_panel
     echo "DT model   : $(dt_str "$DT/model")"
     echo "Kernel     : $(uname -r)"
@@ -329,8 +369,11 @@ print_report() {
 }
 
 case "$1" in
-    --panel)  DetectPanel; print_panel;  exit 0 ;;
-    --report) DetectPanel; print_report; exit 0 ;;
+    --panel)  DetectPanelAuto; print_panel;  exit 0 ;;
+    --report) DetectPanelAuto; print_report; exit 0 ;;
+    --update)
+        if update_db; then echo "Panel database updated"; exit 0; fi
+        echo "Update failed (no internet, wrong date or read-only folder)"; exit 1 ;;
 esac
 
 # ================= Graphical part =================
@@ -357,7 +400,7 @@ fi
 pkill -9 -f gptokeyb
 pkill -9 -f osk.py
 
-printf "\033cStarting Info System v3.0\nPlease wait..." > "$CURR_TTY"
+printf "\033cStarting Info System v3.1\nPlease wait..." > "$CURR_TTY"
 
 ExitMenu() {
     printf "\033c\e[?25h" > "$CURR_TTY"
@@ -406,7 +449,7 @@ ShowInfos() {
     local total_kb avail_kb note="" rows cols height=30 width=54
 
     setfont /usr/share/consolefonts/Lat7-Terminus16.psf.gz
-    DetectPanel
+    DetectPanelAuto
 
     # Unknown or approximate panel: save what is needed to add it
     if [ "$PANEL_STATUS" != "exact" ] && [ -n "$PANEL_SEQ" ]; then

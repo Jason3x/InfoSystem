@@ -1,0 +1,60 @@
+name: Update panels
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"   # every Monday
+  workflow_dispatch:       # "Run workflow" button
+  push:
+    branches: [main]
+    paths: [panels.db]     # name corrected by hand: refresh InfoSystem.sh
+
+permissions:
+  contents: write
+
+concurrency: update-panels
+
+defaults:
+  run:
+    shell: bash   # stop on errors, even in pipes
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Look for new panels
+        run: python3 tools/update_panels.py | tee /tmp/result.txt
+
+      - name: Check the script
+        run: bash -n InfoSystem.sh
+
+      - name: Commit
+        run: |
+          cat /tmp/result.txt >> "$GITHUB_STEP_SUMMARY"
+          git add panels.db InfoSystem.sh
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update panel database" -m "$(sed -n '/new panel/,$p' /tmp/result.txt)"
+          git pull --rebase -q
+          git push
+
+      - name: Release (only when new panels were added)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -qE '^[1-9][0-9]* new panel' /tmp/result.txt || exit 0
+          version=$(sed -nE 's/^APP_NAME=.* v([0-9.]+) .*/\1/p' InfoSystem.sh)
+          day=$(date +%Y.%m.%d)
+          {
+            echo "Automatic update of the panel database."
+            echo
+            sed -n '/new panel/,$p' /tmp/result.txt
+            echo
+            echo "Copy \`InfoSystem.sh\` to \`roms/tools\` (or \`roms2/tools\` with 2 SD cards)."
+          } > /tmp/notes.md
+          gh release create "InfoSystem_v${version}_${day}.${GITHUB_RUN_NUMBER}" InfoSystem.sh \
+            --target "$(git rev-parse HEAD)" --latest \
+            --title "InfoSystem v${version} - panels ${day}" \
+            --notes-file /tmp/notes.md
